@@ -30,7 +30,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             build-essential clang lld llvm make git gh \
-            unzip tar ca-certificates python3 mono-complete
+            unzip tar ca-certificates python3
 
       - name: Setup OpenOrbis Toolchain & Stub Libraries
         env:
@@ -78,10 +78,10 @@ jobs:
 
           LINK_X="$(find "$OO_PS4_TOOLCHAIN" -type f -name link.x -print -quit)"
           CREATE_FSELF="$(find "$OO_PS4_TOOLCHAIN" -type f -name create-fself -print -quit)"
-          PKG_TOOL="$(find "$OO_PS4_TOOLCHAIN" -type f -name PkgTool.Core.exe -print -quit)"
+          PKG_TOOL="$(find "$OO_PS4_TOOLCHAIN" -path "*/linux/*" -type f -name "PkgTool.Core*" -print -quit)"
           CRT1="$(find "$OO_PS4_TOOLCHAIN" -type f -name crt1.o -print -quit)"
 
-          chmod +x "$CREATE_FSELF"
+          chmod +x "$CREATE_FSELF" "$PKG_TOOL"
 
           echo "LIB_DIR=$OO_PS4_TOOLCHAIN/lib" >> "$GITHUB_ENV"
           echo "SDL_INC=$SDL_INC" >> "$GITHUB_ENV"
@@ -151,7 +151,6 @@ jobs:
           python3 - << 'EOF'
           import os, struct, zlib
 
-          # 1. Generate param.sfo
           entries = [
               ("APP_TYPE", 0x0404, 4, 1),
               ("APP_VER", 0x0204, 8, "01.00"),
@@ -190,7 +189,6 @@ jobs:
           with open("pkg-app/sce_sys/param.sfo", "wb") as f:
               f.write(sfo)
 
-          # 2. Generate icon0.png (512x512)
           w, h = 512, 512
           row = bytes([0] + [20, 60, 140, 255] * w)
           raw_png = row * h
@@ -200,7 +198,6 @@ jobs:
           with open("pkg-app/sce_sys/icon0.png", "wb") as f:
               f.write(png)
 
-          # 3. Generate UniversalScreenRec.gp4
           pkg_dir = os.path.abspath("pkg-app")
           gp4 = f'''<?xml version="1.0" encoding="utf-8" standalone="yes"?>
           <psproject fmt="gp4" version="1000">
@@ -226,7 +223,7 @@ jobs:
               f.write(gp4)
           EOF
 
-          mono "$PKG_TOOL" pkg_build packaging/UniversalScreenRec.gp4 build/pkg
+          "$PKG_TOOL" pkg_build packaging/UniversalScreenRec.gp4 build/pkg
 
       - name: Upload PKG Artifact
         uses: actions/upload-artifact@v4
