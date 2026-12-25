@@ -13,7 +13,7 @@ typedef struct {
     uint32_t width;
     uint32_t height;
     uint32_t fps;
-    uint32_t format;    /* 1 = BGRA8888 / RGBA8888 */
+    uint32_t format;    /* 1 = BGRA8888 / ARGB8888 */
 } usr_video_header_t;
 
 typedef struct {
@@ -61,10 +61,16 @@ int usr_capture_start(void) {
     if (!g_initialized) return -1;
     if (g_status.state == USR_STATE_RECORDING) return 0;
 
+    mkdir(g_config.output_dir, 0777);
+
     time_t now = time(NULL);
     struct tm *tm_info = localtime(&now);
     char timestamp[32];
-    strftime(timestamp, sizeof(timestamp), "%Y%m%d_%H%M%S", tm_info);
+    if (tm_info) {
+        strftime(timestamp, sizeof(timestamp), "%Y%m%d_%H%M%S", tm_info);
+    } else {
+        snprintf(timestamp, sizeof(timestamp), "%lu", (unsigned long)now);
+    }
 
     snprintf(g_status.current_file, sizeof(g_status.current_file),
              "%s/USR_%s.usrv", g_config.output_dir, timestamp);
@@ -86,6 +92,14 @@ int usr_capture_start(void) {
     hdr.format = 1;
 
     size_t written = fwrite(&hdr, 1, sizeof(hdr), g_out_file);
+    if (written != sizeof(hdr)) {
+        fclose(g_out_file);
+        g_out_file = NULL;
+        g_status.state = USR_STATE_ERROR;
+        sync_ipc();
+        return -1;
+    }
+
     g_status.frames_captured = 0;
     g_status.bytes_written = written;
     g_status.last_error[0] = '\0';
@@ -98,6 +112,9 @@ int usr_capture_push_frame(const void *rgba_buffer, uint32_t width, uint32_t hei
     if (g_status.state != USR_STATE_RECORDING || !g_out_file || !rgba_buffer) {
         return -1;
     }
+    if (width == 0 || height == 0 || width > 3840 || height > 2160) {
+        return -1;
+    }
 
     uint32_t row_bytes = width * 4;
     if (pitch < row_bytes) pitch = row_bytes;
@@ -106,16 +123,19 @@ int usr_capture_push_frame(const void *rgba_buffer, uint32_t width, uint32_t hei
     fhdr.frame_index = g_status.frames_captured;
     fhdr.data_size = row_bytes * height;
 
-    size_t w_hdr = fwrite(&fhdr, 1, sizeof(fhdr), g_out_file);
-    if (w_hdr != sizeof(fhdr)) {
+    if (fwrite(&fhdr, 1, sizeof(fhdr), g_out_file) != sizeof(fhdr)) {
         usr_capture_stop();
         return -1;
     }
-    g_status.bytes_written += w_hdr;
+    g_status.bytes_written += sizeof(fhdr);
 
     const uint8_t *src = (const uint8_t *)rgba_buffer;
     for (uint32_t y = 0; y < height; y++) {
-        size_t w_row = fwrite(src + (y * pitch), 1, row_bytes, g_out_file);
+        size_t w_row = fwrite(src + ((size_t)y * pitch), 1, row_bytes, g_out_file);
+        if (w_row != row_bytes) {
+            usr_capture_stop();
+            return -1;
+        }
         g_status.bytes_written += w_row;
     }
 
