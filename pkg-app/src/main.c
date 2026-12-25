@@ -7,7 +7,6 @@
 #include <unistd.h>
 
 #include <orbis/Pad.h>
-#include <orbis/Sysmodule.h>
 #include <orbis/UserService.h>
 #include <orbis/VideoOut.h>
 #include <orbis/libkernel.h>
@@ -43,7 +42,7 @@ typedef struct {
 } rec_entry_t;
 
 static int g_video_handle = -1;
-static int g_flip_queue = -1;
+static OrbisKernelEqueue g_flip_queue = 0;
 static void *g_fb_addr[FB_COUNT];
 static int g_cur_fb = 0;
 
@@ -51,7 +50,6 @@ static rec_entry_t g_files[MAX_FILES];
 static int g_file_count = 0;
 static int g_selected = 0;
 
-/* Minimal 5x7 bitmap font for crisp on-screen text without external font files */
 static const uint8_t FONT5X7[][5] = {
     {0x00,0x00,0x00,0x00,0x00}, /* ' ' (32) */
     {0x00,0x00,0x5F,0x00,0x00}, /* ! */
@@ -270,9 +268,6 @@ static void play_recording(int pad_handle, const char *path) {
 }
 
 int main(void) {
-    sceSysmoduleLoadModule(ORBIS_SYSMODULE_USER_SERVICE);
-    sceSysmoduleLoadModule(ORBIS_SYSMODULE_PAD);
-
     mkdir(REC_DIR, 0777);
     usr_ipc_init();
 
