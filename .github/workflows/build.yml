@@ -1,4 +1,4 @@
-name: UniversalScreenRec - PKG Build
+name: Build UniversalScreenRec Plugin
 
 on:
   push:
@@ -6,41 +6,57 @@ on:
       - main
       - master
     paths:
-      - "pkg-app/**"
+      - "plugin/**"
       - "capture/**"
-      - "packaging/**"
       - ".github/workflows/build.yml"
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build-pkg:
-    name: Build UniversalScreenRec.pkg
+  build:
+    name: Build PS4 GoldHEN Plugin
     runs-on: ubuntu-22.04
 
     env:
       OO_PS4_TOOLCHAIN: /opt/OpenOrbis/PS4Toolchain
-      BUILD_DIR: build/app
-      DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: 1
+      GOLDHEN_SDK: /tmp/GoldHEN_SDK
 
     steps:
-      - name: Checkout UniversalScreenRec
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Linux dependencies
+      - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential clang lld llvm make git gh \
-            unzip tar ca-certificates python3 libssl-dev
+            build-essential \
+            clang \
+            lld \
+            llvm \
+            make \
+            git \
+            gh \
+            unzip \
+            tar \
+            ca-certificates \
+            gcc-multilib \
+            g++-multilib
 
-      - name: Setup OpenOrbis Toolchain & Stub Libraries
+      - name: Prepare OpenOrbis toolchain directory
+        run: |
+          sudo mkdir -p "$OO_PS4_TOOLCHAIN"
+          sudo chown -R "$(id -u):$(id -g)" /opt/OpenOrbis
+
+      - name: Download OpenOrbis toolchain
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-
-          sudo mkdir -p "$OO_PS4_TOOLCHAIN"
-          sudo chown -R "$(id -u):$(id -g)" /opt/OpenOrbis
 
           gh repo clone OpenOrbis/OpenOrbis-PS4-Toolchain \
             "$OO_PS4_TOOLCHAIN" -- --depth 1
@@ -50,234 +66,185 @@ jobs:
             -p "*" \
             -D "$RUNNER_TEMP" || true
 
-          for f in "$RUNNER_TEMP"/*.zip; do
-            if [ -f "$f" ]; then
-              unzip -oq "$f" -d "$OO_PS4_TOOLCHAIN"
-            fi
+          find "$RUNNER_TEMP" -maxdepth 1 -type f \
+            \( -name "*.zip" -o -name "*.tar.gz" -o -name "*.tgz" \) \
+            -print0 |
+          while IFS= read -r -d '' archive; do
+            case "$archive" in
+              *.zip)
+                unzip -oq "$archive" -d "$OO_PS4_TOOLCHAIN"
+                ;;
+              *.tar.gz|*.tgz)
+                tar -xzf "$archive" -C "$OO_PS4_TOOLCHAIN"
+                ;;
+            esac
           done
 
-          for f in "$RUNNER_TEMP"/*.tar.gz; do
-            if [ -f "$f" ]; then
-              tar -xzf "$f" -C "$OO_PS4_TOOLCHAIN"
-            fi
-          done
-
-          LIB_KERNEL="$(find "$OO_PS4_TOOLCHAIN" -type f -name libkernel.so -print -quit)"
-          if [ -z "$LIB_KERNEL" ]; then
-            make -C "$OO_PS4_TOOLCHAIN/src/lib"
-            LIB_KERNEL="$(find "$OO_PS4_TOOLCHAIN" -type f -name libkernel.so -print -quit)"
-          fi
-
-          LIB_DIR="$(dirname "$LIB_KERNEL")"
-          mkdir -p "$OO_PS4_TOOLCHAIN/lib"
-          if [ "$LIB_DIR" != "$OO_PS4_TOOLCHAIN/lib" ]; then
-            cp -a "$LIB_DIR"/. "$OO_PS4_TOOLCHAIN/lib/"
-          fi
-
-          SDL_H="$(find "$OO_PS4_TOOLCHAIN" -type f -name SDL.h -print -quit)"
-          SDL_INC="$(dirname "$(dirname "$SDL_H")")"
-
-          LINK_X="$(find "$OO_PS4_TOOLCHAIN" -type f -name link.x -print -quit)"
-          CREATE_FSELF="$(find "$OO_PS4_TOOLCHAIN" -type f -name create-fself -print -quit)"
-          PKG_TOOL="$(find "$OO_PS4_TOOLCHAIN" -path "*/linux/*" -type f -name "PkgTool.Core*" -print -quit)"
-          CRT1="$(find "$OO_PS4_TOOLCHAIN" -type f -name crt1.o -print -quit)"
-
-          chmod +x "$CREATE_FSELF" "$PKG_TOOL"
-
-          echo "LIB_DIR=$OO_PS4_TOOLCHAIN/lib" >> "$GITHUB_ENV"
-          echo "SDL_INC=$SDL_INC" >> "$GITHUB_ENV"
-          echo "LINK_X=$LINK_X" >> "$GITHUB_ENV"
-          echo "CREATE_FSELF=$CREATE_FSELF" >> "$GITHUB_ENV"
-          echo "PKG_TOOL=$PKG_TOOL" >> "$GITHUB_ENV"
-          echo "CRT1=$CRT1" >> "$GITHUB_ENV"
-
-      - name: Compile & Link App (eboot.bin)
+      - name: Build missing OpenOrbis libraries
         run: |
           set -euo pipefail
 
-          mkdir -p "$BUILD_DIR" pkg-app/sce_sys pkg-app/sce_module
+          mkdir -p "$OO_PS4_TOOLCHAIN/lib"
 
-          find "$OO_PS4_TOOLCHAIN" -type f -name "*.prx" -exec cp -f {} pkg-app/sce_module/ \;
+          if [ ! -f "$OO_PS4_TOOLCHAIN/lib/libkernel.so" ]; then
+            make -C "$OO_PS4_TOOLCHAIN/src/lib"
+          fi
+
+          if [ -d "$OO_PS4_TOOLCHAIN/src/lib/build/lib" ]; then
+            find "$OO_PS4_TOOLCHAIN/src/lib/build/lib" \
+              -maxdepth 1 -type f -name "*.so" \
+              -exec cp -f {} "$OO_PS4_TOOLCHAIN/lib/" \;
+          fi
+
+          find "$OO_PS4_TOOLCHAIN" \
+            -type f \
+            -name "*.so" \
+            ! -path "$OO_PS4_TOOLCHAIN/lib/*" \
+            -exec cp -f {} "$OO_PS4_TOOLCHAIN/lib/" \;
+
+          if [ ! -f "$OO_PS4_TOOLCHAIN/lib/libkernel.so" ]; then
+            echo "ERROR: libkernel.so is missing."
+            exit 1
+          fi
+
+          if [ ! -f "$OO_PS4_TOOLCHAIN/link.x" ]; then
+            echo "ERROR: OpenOrbis link.x is missing."
+            exit 1
+          fi
+
+          chmod +x "$OO_PS4_TOOLCHAIN/bin/linux/create-fself"
+
+      - name: Clone GoldHEN Plugin SDK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          gh repo clone GoldHEN/GoldHEN_Plugins_SDK \
+            "$GOLDHEN_SDK" -- --depth 1
+
+      - name: Build GoldHEN Plugin SDK
+        run: |
+          set -euo pipefail
+
+          make -C "$GOLDHEN_SDK" \
+            OO_PS4_TOOLCHAIN="$OO_PS4_TOOLCHAIN"
+
+          if [ ! -f "$GOLDHEN_SDK/libGoldHEN_Hook.a" ]; then
+            echo "ERROR: libGoldHEN_Hook.a was not generated."
+            exit 1
+          fi
+
+          if [ ! -f "$GOLDHEN_SDK/build/crtprx.o" ]; then
+            echo "ERROR: crtprx.o was not generated."
+            exit 1
+          fi
+
+          cp "$GOLDHEN_SDK/libGoldHEN_Hook.a" \
+            "$OO_PS4_TOOLCHAIN/lib/"
+
+      - name: Validate source files
+        run: |
+          set -euo pipefail
+
+          for source in \
+            plugin/screenrec_plugin.c \
+            capture/capture_engine.c \
+            capture/usr_ipc.c \
+            capture/capture_engine.h \
+            capture/usr_ipc.h
+          do
+            if [ ! -f "$source" ]; then
+              echo "ERROR: Required source file missing: $source"
+              exit 1
+            fi
+          done
+
+      - name: Compile plugin and capture engine
+        run: |
+          set -euo pipefail
+
+          mkdir -p build/objects
 
           COMMON_FLAGS=(
             --target=x86_64-pc-freebsd12-elf
             -fPIC
             -funwind-tables
             -Wall
+            -Wextra
             -O2
             -isysroot "$OO_PS4_TOOLCHAIN"
             -isystem "$OO_PS4_TOOLCHAIN/include"
-            -I"$SDL_INC"
-            -Ipkg-app
+            -I"$GOLDHEN_SDK/include"
+            -I"$GOLDHEN_SDK/include/GoldHEN"
+            -Iplugin
             -Icapture
           )
 
-          clang "${COMMON_FLAGS[@]}" -c pkg-app/src/main.c -o "$BUILD_DIR/main.o"
-          clang "${COMMON_FLAGS[@]}" -c capture/capture_engine.c -o "$BUILD_DIR/capture_engine.o"
-          clang "${COMMON_FLAGS[@]}" -c capture/usr_ipc.c -o "$BUILD_DIR/usr_ipc.o"
+          clang "${COMMON_FLAGS[@]}" -c \
+            plugin/screenrec_plugin.c \
+            -o build/objects/screenrec_plugin.o
+
+          clang "${COMMON_FLAGS[@]}" -c \
+            capture/capture_engine.c \
+            -o build/objects/capture_engine.o
+
+          clang "${COMMON_FLAGS[@]}" -c \
+            capture/usr_ipc.c \
+            -o build/objects/usr_ipc.o
+
+      - name: Link UniversalScreenRec ELF
+        run: |
+          set -euo pipefail
 
           ld.lld \
             -m elf_x86_64 \
             -pie \
-            --script "$LINK_X" \
+            --script "$OO_PS4_TOOLCHAIN/link.x" \
+            -e _init \
             --eh-frame-hdr \
-            --allow-shlib-undefined \
-            -L"$LIB_DIR" \
-            "$CRT1" \
-            "$BUILD_DIR/main.o" \
-            "$BUILD_DIR/capture_engine.o" \
-            "$BUILD_DIR/usr_ipc.o" \
-            -lSDL2 \
+            -L"$OO_PS4_TOOLCHAIN/lib" \
+            -L"$GOLDHEN_SDK" \
+            "$GOLDHEN_SDK/build/crtprx.o" \
+            build/objects/screenrec_plugin.o \
+            build/objects/capture_engine.o \
+            build/objects/usr_ipc.o \
+            -o build/UniversalScreenRec.elf \
+            -lGoldHEN_Hook \
             -lSceVideoOut \
             -lScePad \
             -lSceUserService \
-            -lSceAudioOut \
             -lSceSysUtil \
-            -lc \
             -lSceLibcInternal \
             -lkernel \
-            -lSceSysmodule \
-            -o "$BUILD_DIR/UniversalScreenRec.elf"
+            -lSceSysmodule
 
-          "$CREATE_FSELF" \
-            -in="$BUILD_DIR/UniversalScreenRec.elf" \
-            -out="$BUILD_DIR/UniversalScreenRec.oelf" \
-            --eboot=pkg-app/eboot.bin \
-            --paid 0x3800000000000011
+          if [ ! -s build/UniversalScreenRec.elf ]; then
+            echo "ERROR: Plugin ELF was not generated."
+            exit 1
+          fi
 
-      - name: Package PS4 PKG
+      - name: Generate UniversalScreenRec PRX
         run: |
           set -euo pipefail
 
-          mkdir -p packaging pkg-app/sce_sys build/pkg
+          mkdir -p plugin
 
-          python3 - << 'EOF'
-          import os, struct, zlib, math
+          "$OO_PS4_TOOLCHAIN/bin/linux/create-fself" \
+            -in=build/UniversalScreenRec.elf \
+            -out=build/UniversalScreenRec.oelf \
+            --lib="$GITHUB_WORKSPACE/plugin/UniversalScreenRec.prx" \
+            --paid 0x3800000000000011
 
-          entries = [
-              ("APP_TYPE", 0x0404, 4, 1),
-              ("APP_VER", 0x0204, 8, "01.00"),
-              ("ATTRIBUTE", 0x0404, 4, 0),
-              ("CATEGORY", 0x0204, 4, "gd"),
-              ("CONTENT_ID", 0x0204, 48, "UP9000-USRC00001_00-UNIVERSALSCRNREC"),
-              ("DOWNLOAD_DATA_SIZE", 0x0404, 4, 0),
-              ("SYSTEM_VER", 0x0404, 4, 0x05050000),
-              ("TITLE", 0x0204, 128, "UniversalScreenRec"),
-              ("TITLE_ID", 0x0204, 12, "USRC00001"),
-              ("VERSION", 0x0204, 8, "01.00"),
-          ]
-          entries.sort(key=lambda x: x[0])
-          key_table, data_table, index_entries = bytearray(), bytearray(), []
-          for key, fmt, max_len, val in entries:
-              k_off = len(key_table)
-              key_table.extend(key.encode("utf-8") + b"\x00")
-              d_off = len(data_table)
-              if fmt == 0x0204:
-                  raw = val.encode("utf-8") + b"\x00"
-                  u_len = len(raw)
-                  data_table.extend(raw.ljust(max_len, b"\x00"))
-              else:
-                  u_len, max_len = 4, 4
-                  data_table.extend(struct.pack("<I", val))
-              index_entries.append((k_off, fmt, u_len, max_len, d_off))
-          while len(key_table) % 4 != 0:
-              key_table.append(0)
-          k_base = 20 + len(entries) * 16
-          d_base = k_base + len(key_table)
-          sfo = bytearray(struct.pack("<IIIII", 0x46535000, 0x00000101, k_base, d_base, len(entries)))
-          for idx in index_entries:
-              sfo.extend(struct.pack("<HHIII", *idx))
-          sfo.extend(key_table)
-          sfo.extend(data_table)
-          with open("pkg-app/sce_sys/param.sfo", "wb") as f:
-              f.write(sfo)
+          if [ ! -s plugin/UniversalScreenRec.prx ]; then
+            echo "ERROR: PRX generation failed."
+            exit 1
+          fi
 
-          # Modern 512x512 PS4 Screen Recorder Icon
-          w, h = 512, 512
-          cx, cy = w // 2, h // 2
-          raw_png = bytearray()
-          for y in range(h):
-              raw_png.append(0)
-              t = y / float(h)
-              bg_r = int(10 + 18 * t)
-              bg_g = int(28 + 52 * t)
-              bg_b = int(75 + 115 * t)
-              for x in range(w):
-                  r, g, b = bg_r, bg_g, bg_b
-                  dx = abs(x - cx)
-                  dy = abs(y - cy)
-                  dist = math.hypot(x - cx, y - cy)
-
-                  # Outer cyan glow ring
-                  if 168 <= dist <= 182:
-                      r, g, b = 45, 185, 255
-                  # Dark inner circle badge
-                  elif dist < 168:
-                      r, g, b = 12, 22, 46
-
-                  # White viewfinder frame inside badge
-                  if (92 <= dx <= 104 and dy <= 76) or (92 <= dy <= 104 and dx <= 104):
-                      if dx <= 104 and dy <= 104:
-                          r, g, b = 240, 246, 255
-
-                  # Red REC dot in center
-                  if dist <= 42:
-                      r, g, b = 235, 38, 52
-                  elif 42 < dist <= 48:
-                      r, g, b = 255, 110, 120
-
-                  raw_png.extend((r, g, b, 255))
-
-          def chunk(tag, data):
-              return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xffffffff)
-          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(bytes(raw_png), 9)) + chunk(b"IEND", b"")
-          with open("pkg-app/sce_sys/icon0.png", "wb") as f:
-              f.write(png)
-
-          pkg_dir = os.path.abspath("pkg-app")
-          files_xml = [
-              f'    <file targ_path="eboot.bin" orig_path="{pkg_dir}/eboot.bin" />',
-              f'    <file targ_path="sce_sys/param.sfo" orig_path="{pkg_dir}/sce_sys/param.sfo" />',
-              f'    <file targ_path="sce_sys/icon0.png" orig_path="{pkg_dir}/sce_sys/icon0.png" />',
-          ]
-          mod_dir = os.path.join(pkg_dir, "sce_module")
-          for fn in sorted(os.listdir(mod_dir)):
-              full_p = os.path.join(mod_dir, fn)
-              if os.path.isfile(full_p):
-                  files_xml.append(f'    <file targ_path="sce_module/{fn}" orig_path="{full_p}" />')
-
-          files_block = "\n".join(files_xml)
-
-          gp4 = f'''<?xml version="1.0" encoding="utf-8" standalone="yes"?>
-          <psproject fmt="gp4" version="1000">
-            <volume>
-              <volume_type>pkg_ps4_app</volume_type>
-              <volume_id>PS4VOLUME</volume_id>
-              <volume_ts>2026-01-01 00:00:00</volume_ts>
-              <package content_id="UP9000-USRC00001_00-UNIVERSALSCRNREC" passcode="00000000000000000000000000000000" storage_type="digital50" app_type="full" />
-              <chunk_info chunk_count="1" scenario_count="1">
-                <chunks><chunk id="0" layer_no="0" label="Chunk #0" /></chunks>
-                <scenarios default_id="0"><scenario id="0" type="sp" initial_chunk_count="1" label="Scenario #0">0</scenario></scenarios>
-              </chunk_info>
-            </volume>
-            <files img_no="0">
-          {files_block}
-            </files>
-            <rootdir>
-              <dir targ_name="sce_sys" />
-              <dir targ_name="sce_module" />
-            </rootdir>
-          </psproject>
-          '''
-          with open("packaging/UniversalScreenRec.gp4", "w", encoding="utf-8") as f:
-              f.write(gp4)
-          EOF
-
-          "$PKG_TOOL" pkg_build packaging/UniversalScreenRec.gp4 build/pkg
-
-      - name: Upload PKG Artifact
+      - name: Upload UniversalScreenRec PRX
         uses: actions/upload-artifact@v4
         with:
-          name: UniversalScreenRec-PKG
-          path: build/pkg/*.pkg
+          name: UniversalScreenRec-PRX
+          path: plugin/UniversalScreenRec.prx
           if-no-files-found: error
+          retention-days: 30
