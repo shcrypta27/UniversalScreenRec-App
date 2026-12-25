@@ -1,5 +1,5 @@
-#include <SDL2/SDL.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,12 +9,15 @@
 
 #include <orbis/Pad.h>
 #include <orbis/SysUtil.h>
+#include <orbis/UserService.h>
+#include <orbis/VideoOut.h>
 #include <orbis/libkernel.h>
 
 #include "usr_ipc.h"
 
 #define SCREEN_W 1920
 #define SCREEN_H 1080
+#define FB_COUNT 2
 #define MAX_FILES 128
 #define REC_DIR "/data/UniversalScreenRec"
 
@@ -40,9 +43,67 @@ typedef struct {
     uint64_t size_bytes;
 } rec_entry_t;
 
+static int g_video_handle = -1;
+static int g_flip_queue = -1;
+static void *g_fb_addr[FB_COUNT];
+static int g_cur_fb = 0;
+
 static rec_entry_t g_files[MAX_FILES];
 static int g_file_count = 0;
 static int g_selected = 0;
+
+static int init_video(void) {
+    g_video_handle = sceVideoOutOpen(0xFF, 0, 0, NULL);
+    if (g_video_handle < 0) return -1;
+
+    sceKernelCreateEqueue(&g_flip_queue, "USRFlipQueue");
+    sceVideoOutAddFlipEvent(g_flip_queue, g_video_handle, NULL);
+
+    size_t fb_size = (size_t)SCREEN_W * SCREEN_H * 4;
+    size_t total_size = (fb_size * FB_COUNT + 0x1FFFFF) & ~0x1FFFFFULL;
+
+    off_t phys_addr = 0;
+    if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), total_size, 0x200000, 3, &phys_addr) < 0) {
+        return -1;
+    }
+
+    void *base_addr = NULL;
+    if (sceKernelMapDirectMemory(&base_addr, total_size, 0x33, 0, phys_addr, 0x200000) < 0) {
+        return -1;
+    }
+
+    for (int i = 0; i < FB_COUNT; i++) {
+        g_fb_addr[i] = (uint8_t *)base_addr + (i * fb_size);
+        memset(g_fb_addr[i], 0x14, fb_size);
+    }
+
+    OrbisVideoOutBufferAttribute attr;
+    sceVideoOutSetBufferAttribute(&attr, 0x80000000, 1, 0, SCREEN_W, SCREEN_H, SCREEN_W);
+    sceVideoOutRegisterBuffers(g_video_handle, 0, g_fb_addr, FB_COUNT, &attr);
+    sceVideoOutSetFlipRate(g_video_handle, 0);
+    return 0;
+}
+
+static void swap_buffers(void) {
+    sceVideoOutSubmitFlip(g_video_handle, g_cur_fb, 1, 0);
+    OrbisKernelEvent ev;
+    int out_count = 0;
+    sceKernelWaitEqueue(g_flip_queue, &ev, 1, &out_count, NULL);
+    g_cur_fb = (g_cur_fb + 1) % FB_COUNT;
+}
+
+static void fill_rect(uint32_t *fb, int x, int y, int w, int h, uint32_t argb) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > SCREEN_W) w = SCREEN_W - x;
+    if (y + h > SCREEN_H) h = SCREEN_H - y;
+    for (int row = y; row < y + h; row++) {
+        uint32_t *line = fb + (row * SCREEN_W) + x;
+        for (int col = 0; col < w; col++) {
+            line[col] = argb;
+        }
+    }
+}
 
 static void scan_recordings(void) {
     g_file_count = 0;
@@ -70,7 +131,7 @@ static void scan_recordings(void) {
     }
 }
 
-static void play_recording(SDL_Renderer *ren, int pad_handle, const char *path) {
+static void play_recording(int pad_handle, const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return;
 
@@ -79,13 +140,7 @@ static void play_recording(SDL_Renderer *ren, int pad_handle, const char *path) 
         fclose(f);
         return;
     }
-    if (hdr.width == 0 || hdr.height == 0 || hdr.width > 3840 || hdr.height > 2160) {
-        fclose(f);
-        return;
-    }
-
-    SDL_Texture *tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, hdr.width, hdr.height);
-    if (!tex) {
+    if (hdr.width == 0 || hdr.height == 0 || hdr.width > SCREEN_W || hdr.height > SCREEN_H) {
         fclose(f);
         return;
     }
@@ -93,12 +148,10 @@ static void play_recording(SDL_Renderer *ren, int pad_handle, const char *path) 
     uint32_t frame_bytes = hdr.width * hdr.height * 4;
     uint8_t *frame_buf = (uint8_t *)malloc(frame_bytes);
     if (!frame_buf) {
-        SDL_DestroyTexture(tex);
         fclose(f);
         return;
     }
 
-    uint32_t delay_ms = (hdr.fps > 0) ? (1000 / hdr.fps) : 33;
     OrbisPadData pad;
     uint32_t prev_btn = 0xFFFFFFFF;
 
@@ -115,34 +168,32 @@ static void play_recording(SDL_Renderer *ren, int pad_handle, const char *path) 
         if (fhdr.data_size != frame_bytes) break;
         if (fread(frame_buf, 1, frame_bytes, f) != frame_bytes) break;
 
-        SDL_UpdateTexture(tex, NULL, frame_buf, hdr.width * 4);
-        SDL_RenderClear(ren);
-        SDL_RenderCopy(ren, tex, NULL, NULL);
-        SDL_RenderPresent(ren);
-        SDL_Delay(delay_ms);
+        uint32_t *dst = (uint32_t *)g_fb_addr[g_cur_fb];
+        memset(dst, 0, (size_t)SCREEN_W * SCREEN_H * 4);
+        for (uint32_t y = 0; y < hdr.height; y++) {
+            memcpy(dst + (y * SCREEN_W), frame_buf + (y * hdr.width * 4), hdr.width * 4);
+        }
+        swap_buffers();
     }
 
     free(frame_buf);
-    SDL_DestroyTexture(tex);
     fclose(f);
-}
-
-static void draw_bar(SDL_Renderer *ren, int x, int y, int w, int h, Uint8 r, Uint8 g, Uint8 b) {
-    SDL_Rect rc = {x, y, w, h};
-    SDL_SetRenderDrawColor(ren, r, g, b, 255);
-    SDL_RenderFillRect(ren, &rc);
 }
 
 int main(void) {
     mkdir(REC_DIR, 0777);
     usr_ipc_init();
 
-    scePadInit();
-    int pad_handle = scePadOpen(0xFF, 0, 0, NULL);
+    if (init_video() < 0) {
+        return 0;
+    }
 
-    SDL_Init(SDL_INIT_VIDEO);
-    SDL_Window *win = SDL_CreateWindow("UniversalScreenRec", 0, 0, SCREEN_W, SCREEN_H, 0);
-    SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED);
+    sceUserServiceInitialize(NULL);
+    int user_id = 0;
+    sceUserServiceGetInitialUser(&user_id);
+
+    scePadInit();
+    int pad_handle = scePadOpen(user_id, 0, 0, NULL);
 
     scan_recordings();
 
@@ -174,7 +225,7 @@ int main(void) {
                 if (g_selected + 1 < g_file_count) g_selected++;
             }
             if ((pressed & ORBIS_PAD_BUTTON_CROSS) && g_file_count > 0) {
-                play_recording(ren, pad_handle, g_files[g_selected].full_path);
+                play_recording(pad_handle, g_files[g_selected].full_path);
                 prev_btn = 0xFFFFFFFF;
             }
             if ((pressed & ORBIS_PAD_BUTTON_TRIANGLE) && g_file_count > 0) {
@@ -183,16 +234,15 @@ int main(void) {
             }
         }
 
-        /* Background */
-        SDL_SetRenderDrawColor(ren, 14, 20, 36, 255);
-        SDL_RenderClear(ren);
+        uint32_t *fb = (uint32_t *)g_fb_addr[g_cur_fb];
+        fill_rect(fb, 0, 0, SCREEN_W, SCREEN_H, 0xFF0E1424);
 
-        /* Top Header & Start/Stop Status Bar */
-        draw_bar(ren, 80, 60, SCREEN_W - 160, 120, 24, 38, 68);
+        /* Top Bar & Start/Stop Status Indicator */
+        fill_rect(fb, 80, 60, SCREEN_W - 160, 120, 0xFF182644);
         if (ipc.is_recording) {
-            draw_bar(ren, 110, 95, 50, 50, 235, 40, 55); /* Red REC indicator */
+            fill_rect(fb, 110, 95, 50, 50, 0xFFEB2837); /* Red REC dot */
         } else {
-            draw_bar(ren, 110, 95, 50, 50, 45, 190, 110); /* Green Ready indicator */
+            fill_rect(fb, 110, 95, 50, 50, 0xFF2DBE6E); /* Green Ready */
         }
 
         /* Gallery Cards */
@@ -201,20 +251,15 @@ int main(void) {
         for (int i = 0; i < visible && (start_idx + i) < g_file_count; i++) {
             int idx = start_idx + i;
             int y = 220 + i * 95;
-            if (idx == g_selected) {
-                draw_bar(ren, 80, y, SCREEN_W - 160, 80, 45, 135, 230);
-            } else {
-                draw_bar(ren, 80, y, SCREEN_W - 160, 80, 24, 34, 58);
-            }
-            /* Thumbnail preview badge */
-            draw_bar(ren, 100, y + 12, 96, 56, 12, 18, 32);
+            uint32_t card_col = (idx == g_selected) ? 0xFF2D87E6 : 0xFF18223A;
+            fill_rect(fb, 80, y, SCREEN_W - 160, 80, card_col);
+            fill_rect(fb, 100, y + 12, 96, 56, 0xFF0C1220);
         }
 
-        /* Bottom Controls Bar: [Square] Start/Stop | [X] Play | [Triangle] Delete | [O] Back */
-        draw_bar(ren, 80, SCREEN_H - 100, SCREEN_W - 160, 50, 20, 30, 52);
+        /* Bottom Bar */
+        fill_rect(fb, 80, SCREEN_H - 100, SCREEN_W - 160, 50, 0xFF141E34);
 
-        SDL_RenderPresent(ren);
-        SDL_Delay(16);
+        swap_buffers();
     }
 
     return 0;
