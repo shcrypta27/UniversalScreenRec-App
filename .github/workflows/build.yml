@@ -31,7 +31,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             build-essential clang lld llvm make git gh \
-            unzip tar ca-certificates python3 libicu-dev
+            unzip tar ca-certificates python3 wget
+          wget -q http://ubuntu.com -O /tmp/libssl1.1.deb
+          sudo dpkg -i /tmp/libssl1.1.deb
 
       - name: Setup OpenOrbis Toolchain & Stub Libraries
         env:
