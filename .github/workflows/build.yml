@@ -118,6 +118,7 @@ jobs:
             -pie \
             --script "$LINK_X" \
             --eh-frame-hdr \
+            --allow-shlib-undefined \
             -L"$LIB_DIR" \
             "$CRT1" \
             "$BUILD_DIR/main.o" \
@@ -129,6 +130,7 @@ jobs:
             -lSceUserService \
             -lSceAudioOut \
             -lSceSysUtil \
+            -lc \
             -lSceLibcInternal \
             -lkernel \
             -lSceSysmodule \
