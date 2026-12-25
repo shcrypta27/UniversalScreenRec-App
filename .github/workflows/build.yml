@@ -20,6 +20,7 @@ jobs:
     env:
       OO_PS4_TOOLCHAIN: /opt/OpenOrbis/PS4Toolchain
       BUILD_DIR: build/app
+      DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: 1
 
     steps:
       - name: Checkout UniversalScreenRec
@@ -30,7 +31,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             build-essential clang lld llvm make git gh \
-            unzip tar ca-certificates python3
+            unzip tar ca-certificates python3 libicu-dev
 
       - name: Setup OpenOrbis Toolchain & Stub Libraries
         env:
