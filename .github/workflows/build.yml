@@ -152,7 +152,7 @@ jobs:
           mkdir -p packaging pkg-app/sce_sys build/pkg
 
           python3 - << 'EOF'
-          import os, struct, zlib
+          import os, struct, zlib, math
 
           entries = [
               ("APP_TYPE", 0x0404, 4, 1),
@@ -192,12 +192,45 @@ jobs:
           with open("pkg-app/sce_sys/param.sfo", "wb") as f:
               f.write(sfo)
 
+          # Modern 512x512 PS4 Screen Recorder Icon
           w, h = 512, 512
-          row = bytes([0] + [20, 60, 140, 255] * w)
-          raw_png = row * h
+          cx, cy = w // 2, h // 2
+          raw_png = bytearray()
+          for y in range(h):
+              raw_png.append(0)
+              t = y / float(h)
+              bg_r = int(10 + 18 * t)
+              bg_g = int(28 + 52 * t)
+              bg_b = int(75 + 115 * t)
+              for x in range(w):
+                  r, g, b = bg_r, bg_g, bg_b
+                  dx = abs(x - cx)
+                  dy = abs(y - cy)
+                  dist = math.hypot(x - cx, y - cy)
+
+                  # Outer cyan glow ring
+                  if 168 <= dist <= 182:
+                      r, g, b = 45, 185, 255
+                  # Dark inner circle badge
+                  elif dist < 168:
+                      r, g, b = 12, 22, 46
+
+                  # White viewfinder frame inside badge
+                  if (92 <= dx <= 104 and dy <= 76) or (92 <= dy <= 104 and dx <= 104):
+                      if dx <= 104 and dy <= 104:
+                          r, g, b = 240, 246, 255
+
+                  # Red REC dot in center
+                  if dist <= 42:
+                      r, g, b = 235, 38, 52
+                  elif 42 < dist <= 48:
+                      r, g, b = 255, 110, 120
+
+                  raw_png.extend((r, g, b, 255))
+
           def chunk(tag, data):
               return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xffffffff)
-          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw_png, 9)) + chunk(b"IEND", b"")
+          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(bytes(raw_png), 9)) + chunk(b"IEND", b"")
           with open("pkg-app/sce_sys/icon0.png", "wb") as f:
               f.write(png)
 
