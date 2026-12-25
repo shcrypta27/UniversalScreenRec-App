@@ -73,6 +73,9 @@ jobs:
             cp -a "$LIB_DIR"/. "$OO_PS4_TOOLCHAIN/lib/"
           fi
 
+          SDL_H="$(find "$OO_PS4_TOOLCHAIN" -type f -name SDL.h -print -quit)"
+          SDL_INC="$(dirname "$(dirname "$SDL_H")")"
+
           LINK_X="$(find "$OO_PS4_TOOLCHAIN" -type f -name link.x -print -quit)"
           CREATE_FSELF="$(find "$OO_PS4_TOOLCHAIN" -type f -name create-fself -print -quit)"
           PKG_TOOL="$(find "$OO_PS4_TOOLCHAIN" -type f -name PkgTool.Core.exe -print -quit)"
@@ -81,6 +84,7 @@ jobs:
           chmod +x "$CREATE_FSELF"
 
           echo "LIB_DIR=$OO_PS4_TOOLCHAIN/lib" >> "$GITHUB_ENV"
+          echo "SDL_INC=$SDL_INC" >> "$GITHUB_ENV"
           echo "LINK_X=$LINK_X" >> "$GITHUB_ENV"
           echo "CREATE_FSELF=$CREATE_FSELF" >> "$GITHUB_ENV"
           echo "PKG_TOOL=$PKG_TOOL" >> "$GITHUB_ENV"
@@ -100,6 +104,7 @@ jobs:
             -O2
             -isysroot "$OO_PS4_TOOLCHAIN"
             -isystem "$OO_PS4_TOOLCHAIN/include"
+            -I"$SDL_INC"
             -Ipkg-app
             -Icapture
           )
@@ -118,8 +123,11 @@ jobs:
             "$BUILD_DIR/main.o" \
             "$BUILD_DIR/capture_engine.o" \
             "$BUILD_DIR/usr_ipc.o" \
+            -lSDL2 \
             -lSceVideoOut \
             -lScePad \
+            -lSceUserService \
+            -lSceAudioOut \
             -lSceSysUtil \
             -lSceLibcInternal \
             -lkernel \
