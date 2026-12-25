@@ -1,0 +1,151 @@
+name: UniversalScreenRec - PKG Build
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - "pkg-app/**"
+      - "capture/**"
+      - "packaging/**"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+jobs:
+  build-pkg:
+    name: Build UniversalScreenRec.pkg
+    runs-on: ubuntu-latest
+
+    env:
+      OO_PS4_TOOLCHAIN: /opt/OpenOrbis/PS4Toolchain
+      BUILD_DIR: build/app
+
+    steps:
+      - name: Checkout UniversalScreenRec
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang lld llvm make git gh \
+            unzip tar ca-certificates python3 mono-complete
+
+      - name: Setup OpenOrbis Toolchain & Stub Libraries
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          sudo mkdir -p "$OO_PS4_TOOLCHAIN"
+          sudo chown -R "$(id -u):$(id -g)" /opt/OpenOrbis
+
+          gh repo clone OpenOrbis/OpenOrbis-PS4-Toolchain \
+            "$OO_PS4_TOOLCHAIN" -- --depth 1
+
+          gh release download \
+            -R OpenOrbis/OpenOrbis-PS4-Toolchain \
+            -p "*" \
+            -D "$RUNNER_TEMP" || true
+
+          for f in "$RUNNER_TEMP"/*.zip; do
+            if [ -f "$f" ]; then
+              unzip -oq "$f" -d "$OO_PS4_TOOLCHAIN"
+            fi
+          done
+
+          for f in "$RUNNER_TEMP"/*.tar.gz; do
+            if [ -f "$f" ]; then
+              tar -xzf "$f" -C "$OO_PS4_TOOLCHAIN"
+            fi
+          done
+
+          LIB_KERNEL="$(find "$OO_PS4_TOOLCHAIN" -type f -name libkernel.so -print -quit)"
+          if [ -z "$LIB_KERNEL" ]; then
+            make -C "$OO_PS4_TOOLCHAIN/src/lib"
+            LIB_KERNEL="$(find "$OO_PS4_TOOLCHAIN" -type f -name libkernel.so -print -quit)"
+          fi
+
+          LIB_DIR="$(dirname "$LIB_KERNEL")"
+          mkdir -p "$OO_PS4_TOOLCHAIN/lib"
+          if [ "$LIB_DIR" != "$OO_PS4_TOOLCHAIN/lib" ]; then
+            cp -a "$LIB_DIR"/. "$OO_PS4_TOOLCHAIN/lib/"
+          fi
+
+          LINK_X="$(find "$OO_PS4_TOOLCHAIN" -type f -name link.x -print -quit)"
+          CREATE_FSELF="$(find "$OO_PS4_TOOLCHAIN" -type f -name create-fself -print -quit)"
+          PKG_TOOL="$(find "$OO_PS4_TOOLCHAIN" -type f -name PkgTool.Core.exe -print -quit)"
+          CRT1="$(find "$OO_PS4_TOOLCHAIN" -type f -name crt1.o -print -quit)"
+
+          chmod +x "$CREATE_FSELF"
+
+          echo "LIB_DIR=$OO_PS4_TOOLCHAIN/lib" >> "$GITHUB_ENV"
+          echo "LINK_X=$LINK_X" >> "$GITHUB_ENV"
+          echo "CREATE_FSELF=$CREATE_FSELF" >> "$GITHUB_ENV"
+          echo "PKG_TOOL=$PKG_TOOL" >> "$GITHUB_ENV"
+          echo "CRT1=$CRT1" >> "$GITHUB_ENV"
+
+      - name: Compile & Link App (eboot.bin)
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$BUILD_DIR" pkg-app/sce_sys
+
+          COMMON_FLAGS=(
+            --target=x86_64-pc-freebsd12-elf
+            -fPIC
+            -funwind-tables
+            -Wall
+            -O2
+            -isysroot "$OO_PS4_TOOLCHAIN"
+            -isystem "$OO_PS4_TOOLCHAIN/include"
+            -Ipkg-app
+            -Icapture
+          )
+
+          clang "${COMMON_FLAGS[@]}" -c pkg-app/src/main.c -o "$BUILD_DIR/main.o"
+          clang "${COMMON_FLAGS[@]}" -c capture/capture_engine.c -o "$BUILD_DIR/capture_engine.o"
+          clang "${COMMON_FLAGS[@]}" -c capture/usr_ipc.c -o "$BUILD_DIR/usr_ipc.o"
+
+          ld.lld \
+            -m elf_x86_64 \
+            -pie \
+            --script "$LINK_X" \
+            --eh-frame-hdr \
+            -L"$LIB_DIR" \
+            "$CRT1" \
+            "$BUILD_DIR/main.o" \
+            "$BUILD_DIR/capture_engine.o" \
+            "$BUILD_DIR/usr_ipc.o" \
+            -lSceVideoOut \
+            -lScePad \
+            -lSceSysUtil \
+            -lSceLibcInternal \
+            -lkernel \
+            -lSceSysmodule \
+            -o "$BUILD_DIR/UniversalScreenRec.elf"
+
+          "$CREATE_FSELF" \
+            -in="$BUILD_DIR/UniversalScreenRec.elf" \
+            -out="$BUILD_DIR/UniversalScreenRec.oelf" \
+            --eboot=pkg-app/eboot.bin \
+            --paid 0x3800000000000011
+
+      - name: Package PS4 PKG
+        run: |
+          set -euo pipefail
+
+          python3 packaging/generate_param_sfo.py
+          python3 packaging/generate_icon.py
+          python3 packaging/generate_gp4.py
+
+          mkdir -p build/pkg
+          mono "$PKG_TOOL" pkg_build packaging/UniversalScreenRec.gp4 build/pkg
+
+      - name: Upload PKG Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: UniversalScreenRec-PKG
+          path: build/pkg/*.pkg
+          if-no-files-found: error
